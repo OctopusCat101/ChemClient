@@ -1,7 +1,7 @@
 {
   "name": "ChemClient",
   "icon": "icon.png",
-  "version": "1.7.51",
+  "version": "1.7.53",
   "description": "Chem 客户端，支持模块管理、NoirMusic 曲库导出与内容导入",
   "author": "Chem contributors",
   "website": "https://github.com/OctopusCat101/ChemClient",

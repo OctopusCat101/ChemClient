@@ -72,8 +72,6 @@ fn local_error(error: impl std::fmt::Display) -> String {
 struct TrackFiles {
     id: u64,
     files: Vec<ExportFile>,
-    #[serde(default)]
-    recording_gain_applied: bool,
 }
 
 #[derive(Deserialize)]
@@ -129,18 +127,8 @@ struct Download {
     offset: u32,
 }
 
-fn is_recording(id: u64, track: &Value) -> bool {
-    // Legacy recordings have a timestamp-based ID and a recorder-owned artist.
-    const FIRST_ID: u64 = 1 << 52;
-    const LAST_ID: u64 = FIRST_ID + u32::MAX as u64 * 100 + 99;
-    (FIRST_ID..=LAST_ID).contains(&id)
-        && track["artists"].as_array().is_some_and(|artists| {
-            artists.len() == 1 && artists[0]["id"] == 0 && artists[0]["name"] == "录音"
-        })
-}
-
 impl Download {
-    fn open(selected: TrackFiles, id: u64, track: &Value) -> Result<Self, String> {
+    fn open(selected: TrackFiles, id: u64) -> Result<Self, String> {
         if selected.id != id || selected.files.len() > 4 {
             return Err("曲目文件列表无效".into());
         }
@@ -151,10 +139,7 @@ impl Download {
         }
         let transcoder = match source.extension.as_str() {
             "mp3" => None,
-            "nsbc" => Some(Transcoder::new(
-                source.size,
-                !selected.recording_gain_applied && is_recording(id, track),
-            )),
+            "nsbc" => Some(Transcoder::new(source.size)),
             _ => return Err("曲目音频格式不支持导出".into()),
         };
         let (scratch, file) = Staging::open()?;
@@ -288,7 +273,7 @@ pub async fn received(op: u8, result: Result<Vec<u8>, String>) {
         match (op, job.download.as_mut()) {
             (8, None) => {
                 let selected = serde_json::from_slice(&body).map_err(|_| "曲目文件信息无效")?;
-                job.download = Some(Download::open(selected, job.id, &job.track)?);
+                job.download = Some(Download::open(selected, job.id)?);
             }
             (9, Some(download)) => download.write(&body)?,
             _ => return Err("导出应答顺序无效".into()),
@@ -441,63 +426,50 @@ mod tests {
             let n = sbc.encode(&pcm, &mut frame).unwrap();
             source.extend_from_slice(&frame[..n]);
         }
-        let export = |metadata: &Value, gain_applied: Option<bool>| {
-            let mut selected = json!({
+        let selected = serde_json::from_value(json!({
                 "id": id, "files": [
                     { "kind": 0, "extension": "nsbc", "size": source.len() },
                     { "kind": 2, "extension": "lrc", "size": 3 }
                 ]
-            });
-            if let Some(gain_applied) = gain_applied {
-                selected["recording_gain_applied"] = gain_applied.into();
+        }))
+        .unwrap();
+        let mut download = Download::open(selected, id).unwrap();
+        for (index, data) in source.chunks(CHUNK).enumerate() {
+            let offset = (index * CHUNK) as u32;
+            let args = download.request(id).unwrap();
+            assert_eq!(&args[..8], &id.to_le_bytes());
+            assert_eq!(args[8], 0);
+            assert_eq!(&args[9..], &offset.to_le_bytes());
+            download.write(&packet(offset, data)).unwrap();
+        }
+        assert!(download.request(id).is_none());
+        let (mut file, scratch) = download.finish().unwrap();
+        let mut mp3 = Vec::new();
+        file.read_to_end(&mut mp3).unwrap();
+        drop(file);
+        drop(scratch);
+        let mut decoder = nanomp3::Decoder::new();
+        let mut pcm = [0; nanomp3::MAX_SAMPLES_PER_FRAME];
+        let mut remaining = mp3.as_slice();
+        let mut decoded_frames = 0;
+        let mut energy = 0u64;
+        while !remaining.is_empty() {
+            let (used, info) = decoder.decode(remaining, &mut pcm);
+            if used == 0 {
+                break;
             }
-            let selected = serde_json::from_value(selected).unwrap();
-            let mut download = Download::open(selected, id, metadata).unwrap();
-            for (index, data) in source.chunks(CHUNK).enumerate() {
-                let offset = (index * CHUNK) as u32;
-                let args = download.request(id).unwrap();
-                assert_eq!(&args[..8], &id.to_le_bytes());
-                assert_eq!(args[8], 0);
-                assert_eq!(&args[9..], &offset.to_le_bytes());
-                download.write(&packet(offset, data)).unwrap();
+            remaining = &remaining[used..];
+            if let Some(info) = info {
+                assert_eq!(info.sample_rate, 44_100);
+                assert_eq!(info.channels.num(), 2);
+                decoded_frames += 1;
+                energy += pcm[..info.samples_produced * 2]
+                    .iter()
+                    .map(|&sample| u64::from(sample.unsigned_abs()).pow(2))
+                    .sum::<u64>();
             }
-            assert!(download.request(id).is_none());
-            let (mut file, scratch) = download.finish().unwrap();
-            let mut mp3 = Vec::new();
-            file.read_to_end(&mut mp3).unwrap();
-            drop(file);
-            drop(scratch);
-            mp3
-        };
-        let mp3 = export(&track, None);
-        let already_louder = export(&track, Some(true));
-        assert_eq!(already_louder, export(&json!({}), Some(false)));
-        let measure = |mp3: &[u8]| {
-            let mut decoder = nanomp3::Decoder::new();
-            let mut pcm = [0; nanomp3::MAX_SAMPLES_PER_FRAME];
-            let mut remaining = mp3;
-            let mut decoded_frames = 0;
-            let mut energy = 0u64;
-            while !remaining.is_empty() {
-                let (used, info) = decoder.decode(remaining, &mut pcm);
-                if used == 0 {
-                    break;
-                }
-                remaining = &remaining[used..];
-                if let Some(info) = info {
-                    assert_eq!(info.sample_rate, 44_100);
-                    assert_eq!(info.channels.num(), 2);
-                    decoded_frames += 1;
-                    energy += pcm[..info.samples_produced * 2]
-                        .iter()
-                        .map(|&sample| u64::from(sample.unsigned_abs()).pow(2))
-                        .sum::<u64>();
-                }
-            }
-            assert!(decoded_frames >= 8 && energy > 0);
-            energy
-        };
-        assert!(measure(&mp3) >= 32 * measure(&already_louder));
+        }
+        assert!(decoded_frames >= 8 && energy > 0);
     }
 
     #[test]
@@ -507,7 +479,7 @@ mod tests {
             "id": 7, "files": [{ "kind": 0, "extension": "mp3", "size": source.len() }]
         }))
         .unwrap();
-        let mut download = Download::open(selected, 7, &Value::Null).unwrap();
+        let mut download = Download::open(selected, 7).unwrap();
         download.write(&packet(0, source)).unwrap();
         let (mut file, scratch) = download.finish().unwrap();
         let mut mp3 = Vec::new();

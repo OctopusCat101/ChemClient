@@ -1,13 +1,10 @@
-use noirmusic_format::{
-    FRAME_SAMPLES, HEADER_SIZE, Header, SAMPLE_RATE, recording_level::amplify_voice,
-};
+use noirmusic_format::{FRAME_SAMPLES, HEADER_SIZE, Header, SAMPLE_RATE};
 use noirmusic_sbc_codec::Decoder;
 use shine_rs::{Mp3Encoder, Mp3EncoderConfig, StereoMode};
 use std::io::Write;
 
 pub struct Transcoder {
     source_size: u32,
-    boost_recording: bool,
     pending: Vec<u8>,
     codec: Option<Codec>,
 }
@@ -20,10 +17,9 @@ struct Codec {
 }
 
 impl Transcoder {
-    pub fn new(source_size: u32, boost_recording: bool) -> Self {
+    pub fn new(source_size: u32) -> Self {
         Self {
             source_size,
-            boost_recording,
             pending: Vec::new(),
             codec: None,
         }
@@ -69,12 +65,7 @@ impl Transcoder {
                 .decode(bytes, &mut frame)
                 .map_err(|e| format!("无法解码 SBC 音频：{e}"))?;
             let frames = codec.remaining.min(FRAME_SAMPLES.into());
-            let valid = &frame[..frames as usize * 2];
-            if self.boost_recording {
-                pcm.extend(valid.iter().copied().map(amplify_voice));
-            } else {
-                pcm.extend_from_slice(valid);
-            }
+            pcm.extend_from_slice(&frame[..frames as usize * 2]);
             codec.remaining -= frames;
             consumed += codec.frame_bytes;
         }
