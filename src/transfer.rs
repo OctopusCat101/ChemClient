@@ -9,7 +9,6 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     sync::{Mutex, OnceLock},
-    task::{Poll, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -53,12 +52,6 @@ struct Link {
     assets: VecDeque<(String, Value, String)>,
     completed_assets: u8,
     chunk_size: usize,
-    export_reply: Option<ExportReply>,
-}
-#[derive(Default)]
-struct ExportReply {
-    result: Option<Result<Vec<u8>, String>>,
-    wake: Option<Waker>,
 }
 static LINK: OnceLock<Mutex<Link>> = OnceLock::new();
 fn link<R>(f: impl FnOnce(&mut Link) -> R) -> R {
@@ -78,7 +71,7 @@ fn link<R>(f: impl FnOnce(&mut Link) -> R) -> R {
 }
 
 pub fn reset_connection() {
-    cancel_export("手环已断开，导出未完成");
+    crate::library_export::disconnected();
     let timer = link(|l| {
         l.pending = None;
         l.list_offset = 0;
@@ -256,10 +249,14 @@ pub async fn tick() {
         if p.sending {
             return None;
         }
-        if p.progress.elapsed().as_secs() >= if l.command == 1 { 10 } else { 45 }
-            || p.since.elapsed().as_secs() >= 180
-        {
-            return Some(Err("音乐传输长时间未收到应答，请重新连接后重试".to_string()));
+        let timeout = match l.command {
+            1 => 10,
+            8 | 9 => 12,
+            _ => 45,
+        };
+        let hard_limit = if matches!(l.command, 8 | 9) { 20 } else { 180 };
+        if p.progress.elapsed().as_secs() >= timeout || p.since.elapsed().as_secs() >= hard_limit {
+            return Some(Err("手环长时间未应答，请重试".to_string()));
         }
         // File ACKs are available only on the receive owner. Poll promptly
         // during transfer, backing off when flash writes take longer.
@@ -347,16 +344,16 @@ pub async fn received(payload: &str) {
     let Some(op) = op else {
         return;
     };
-    if link(|l| l.export_reply.is_some()) {
+    if matches!(op, 8 | 9) {
         let result = if status == 0 {
             Ok(body.to_vec())
         } else {
             Err(serde_json::from_slice::<Value>(body)
                 .ok()
                 .and_then(|value| value["error"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| format!("曲库读取失败（{status}）")))
+                .unwrap_or_else(|| format!("读取歌曲失败（{status}）")))
         };
-        finish_export_request(result);
+        crate::library_export::received(op, result).await;
         return;
     }
     let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -541,52 +538,12 @@ pub async fn refresh_library() -> Result<(), String> {
 pub fn busy() -> bool {
     link(|l| l.pending.is_some() || l.upload.is_some())
 }
-pub async fn export_request(op: u8, args: Vec<u8>) -> Result<Vec<u8>, String> {
-    if !link(|l| {
-        if l.pending.is_some() || l.upload.is_some() || l.export_reply.is_some() {
-            return false;
+pub fn clear_export_request() {
+    link(|l| {
+        if matches!(l.command, 8 | 9) {
+            l.pending = None;
         }
-        l.export_reply = Some(ExportReply::default());
-        true
-    }) {
-        return Err("请先完成当前操作".into());
-    }
-    let result = match send_command(op, args).await {
-        Ok(()) => std::future::poll_fn(|cx| link(|l| {
-            let Some(reply) = l.export_reply.as_mut() else {
-                return Poll::Ready(Err("导出已取消".into()));
-            };
-            if let Some(result) = reply.result.take() {
-                Poll::Ready(result)
-            } else {
-                reply.wake = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        })).await,
-        Err(error) => Err(error),
-    };
-    link(|l| l.export_reply = None);
-    result
-}
-
-fn finish_export_request(result: Result<Vec<u8>, String>) -> bool {
-    let wake = link(|l| {
-        let reply = l.export_reply.as_mut()?;
-        if reply.result.is_none() {
-            reply.result = Some(result);
-        }
-        let wake = reply.wake.take();
-        l.pending = None;
-        Some(wake)
     });
-    if let Some(Some(waker)) = &wake {
-        waker.wake_by_ref();
-    }
-    wake.is_some()
-}
-
-pub fn cancel_export(message: &str) {
-    finish_export_request(Err(message.into()));
 }
 pub async fn start(path: String, mut song: Value, temporary: bool) -> Result<(), String> {
     if busy() {
@@ -832,15 +789,20 @@ fn retain_upload() -> bool {
     true
 }
 fn fail(e: String) {
-    if link(|l| l.export_reply.is_some()) {
-        cancel_export(&e);
+    let command = link(|l| {
+        l.pending = None;
+        l.command
+    });
+    if matches!(command, 8 | 9) {
+        crate::library_export::failed(e);
         return;
     }
-    let handshake = link(|l| {
-        l.pending = None;
-        l.command == 1
-    });
-    if handshake {
+    if command == 2 || command == 7 {
+        state::with(|s| s.notice(state::NoticeOwner::Library, e));
+        ui::rerender();
+        return;
+    }
+    if command == 1 {
         state::with(|s| s.direct = false);
         tracing::warn!("music handshake: {e}");
         return;

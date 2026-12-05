@@ -1,69 +1,59 @@
-use crate::{astrobox::psys_host_v4::dialog, deadline, state, transfer, ui};
+use crate::{
+    astrobox::psys_host_v4::dialog, deadline, export_mp3::Transcoder, state, transfer, ui,
+};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
-    collections::HashSet,
+    cell::RefCell,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use zip::{ZipWriter, write::SimpleFileOptions};
 
 const CHUNK: usize = 4000;
-const MAX_TRACKS: usize = 4096;
-static CANCEL: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
+}
 
-struct Export {
-    epoch: u64,
+#[derive(Clone)]
+pub struct View {
+    pub id: u64,
+    pub busy: bool,
+    pub saving: bool,
+    pub percent: Option<u64>,
+    pub message: String,
+}
+
+struct Job {
     addr: String,
-}
-
-impl Export {
-    fn check(&self) -> Result<(), String> {
-        if CANCEL.load(Ordering::Acquire) {
-            return Err("已取消导出".into());
-        }
-        if !state::with(|s| {
-            s.connection_epoch == self.epoch && s.addr == self.addr && s.music_connected()
-        }) {
-            return Err("手环连接已变化，导出未完成".into());
-        }
-        Ok(())
-    }
-
-    async fn read(&self, op: u8, args: Vec<u8>) -> Result<Vec<u8>, String> {
-        self.check()?;
-        let reply = transfer::export_request(op, args).await?;
-        self.check()?;
-        Ok(reply)
-    }
-}
-
-impl Drop for Export {
-    fn drop(&mut self) {
-        state::with(|s| {
-            s.library_export = None;
-            s.active = false;
-        });
-    }
-}
-
-pub fn cancel() {
-    CANCEL.store(true, Ordering::Release);
-    transfer::cancel_export("已取消导出");
+    epoch: u64,
+    id: u64,
+    track: Value,
+    download: Option<Download>,
+    last_render: Instant,
 }
 
 struct Staging(PathBuf);
 
 impl Staging {
     fn open() -> Result<(Self, File), String> {
-        fs::create_dir_all("media").map_err(local_error)?;
-        let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let path = PathBuf::from(format!("media/.library-export-{seq}.part"));
-        let file = OpenOptions::new().create_new(true).read(true).write(true)
-            .open(&path).map_err(local_error)?;
+        #[cfg(not(test))]
+        let directory = PathBuf::from("media");
+        #[cfg(test)]
+        let directory = std::env::temp_dir();
+        fs::create_dir_all(&directory).map_err(local_error)?;
+        let seq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = directory.join(format!(".library-export-{seq}.part"));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(local_error)?;
         Ok((Self(path), file))
     }
 }
@@ -75,13 +65,15 @@ impl Drop for Staging {
 }
 
 fn local_error(error: impl std::fmt::Display) -> String {
-    format!("无法保存曲库：{error}")
+    format!("无法保存歌曲：{error}")
 }
 
 #[derive(Deserialize)]
 struct TrackFiles {
     id: u64,
     files: Vec<ExportFile>,
+    #[serde(default)]
+    recording_gain_applied: bool,
 }
 
 #[derive(Deserialize)]
@@ -91,30 +83,35 @@ struct ExportFile {
     size: u32,
 }
 
-impl ExportFile {
-    fn entry(&self, id: u64, name: &str) -> Option<(String, &'static str)> {
-        let (label, extensions, limit) = match self.kind {
-            0 => ("audio", &["mp3", "nsbc"][..], 128 * 1024 * 1024),
-            1 => ("cover", &["ncv", "jpg", "jpeg", "png", "bin"][..], 1024 * 1024),
-            2 => ("lyrics", &["lrc", "json", "txt"][..], 96 * 1024),
-            3 => ("background", &["bin"][..], 1024 * 1024),
-            _ => return None,
-        };
-        if !(1..=limit).contains(&self.size) || !extensions.contains(&self.extension.as_str()) {
-            return None;
-        }
-        let name: String = name.chars().take(64)
-            .map(|c| if c.is_control() || "/\\:<>?\"|*".contains(c) { '_' } else { c })
-            .collect();
-        let name = name.trim_matches([' ', '.']);
-        Some((format!("tracks/{id} {}/{label}.{}", if name.is_empty() { "track" } else { name }, self.extension), label))
-    }
+fn filename(id: u64, track: &Value) -> String {
+    let name: String = track["name"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || "/\\:<>?\"|*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let name = name.trim_matches([' ', '.']);
+    format!(
+        "{id} {}.mp3",
+        if name.is_empty() { "NoirMusic" } else { name }
+    )
 }
 
 fn chunk(body: &[u8], offset: u32, file_size: u32) -> Result<&[u8], String> {
-    let invalid = || "曲库分块校验失败".to_owned();
-    let expected = file_size.checked_sub(offset).ok_or_else(invalid)?.min(CHUNK as u32);
-    if expected == 0 || body.len() != 12 + expected as usize
+    let invalid = || "歌曲分块校验失败".to_owned();
+    let expected = file_size
+        .checked_sub(offset)
+        .ok_or_else(invalid)?
+        .min(CHUNK as u32);
+    if expected == 0
+        || body.len() != 12 + expected as usize
         || &body[..4] != b"NMX1"
         || body[4..8] != offset.to_le_bytes()
         || body[8..12] != (!transfer::crc32(!0, &body[12..])).to_le_bytes()
@@ -124,87 +121,86 @@ fn chunk(body: &[u8], offset: u32, file_size: u32) -> Result<&[u8], String> {
     Ok(&body[12..])
 }
 
-async fn tracks(export: &Export) -> Result<Vec<Value>, String> {
-    let mut tracks = Vec::new();
-    let mut expected = None;
-    let mut ids = HashSet::new();
-    loop {
-        let index = tracks.len();
-        let raw = export.read(2, (index as u32).to_le_bytes().to_vec()).await?;
-        let page: Value = serde_json::from_slice(&raw).map_err(|_| "曲库列表无效")?;
-        let total = page["total"].as_u64().filter(|n| *n <= MAX_TRACKS as u64)
-            .ok_or("曲库数量无效")? as usize;
-        let rows = page["tracks"].as_array().ok_or("曲库列表无效")?;
-        if *expected.get_or_insert(total) != total || page["offset"].as_u64() != Some(index as u64)
-            || rows.len() > 2 || index + rows.len() > total || (rows.is_empty() && index < total)
-        {
-            return Err("曲库已变化，请重新导出".into());
-        }
-        for row in rows {
-            if row["native"] != true || !ids.insert(row["id"].as_u64().ok_or("曲目编号无效")?) {
-                return Err("曲目列表无效".into());
-            }
-            tracks.push(row.clone());
-        }
-        if tracks.len() == total {
-            return Ok(tracks);
-        }
-    }
+struct Download {
+    file: File,
+    scratch: Staging,
+    transcoder: Option<Transcoder>,
+    size: u32,
+    offset: u32,
 }
 
-async fn archive(export: &Export, file: File, mut tracks: Vec<Value>) -> Result<File, String> {
-    let mut zip = ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let total = tracks.len();
-    let mut last_render = Instant::now();
-    let mut bytes = 0u64;
-    for (index, track) in tracks.iter_mut().enumerate() {
-        let id = track["id"].as_u64().ok_or("曲目编号无效")?;
-        let name = track["name"].as_str().unwrap_or_default();
-        let raw = export.read(8, id.to_le_bytes().to_vec()).await?;
-        let selected: TrackFiles = serde_json::from_slice(&raw).map_err(|_| "曲目文件信息无效")?;
-        if selected.id != id || selected.files.len() > 4
-            || selected.files.first().is_none_or(|file| file.kind != 0)
-        {
+fn is_recording(id: u64, track: &Value) -> bool {
+    // Legacy recordings have a timestamp-based ID and a recorder-owned artist.
+    const FIRST_ID: u64 = 1 << 52;
+    const LAST_ID: u64 = FIRST_ID + u32::MAX as u64 * 100 + 99;
+    (FIRST_ID..=LAST_ID).contains(&id)
+        && track["artists"].as_array().is_some_and(|artists| {
+            artists.len() == 1 && artists[0]["id"] == 0 && artists[0]["name"] == "录音"
+        })
+}
+
+impl Download {
+    fn open(selected: TrackFiles, id: u64, track: &Value) -> Result<Self, String> {
+        if selected.id != id || selected.files.len() > 4 {
             return Err("曲目文件列表无效".into());
         }
-        let mut paths = json!({});
-        for file in selected.files {
-            let (entry, label) = file.entry(id, name).ok_or("曲目文件信息无效")?;
-            if !paths[label].is_null() {
-                return Err("曲目文件重复".into());
-            }
-            bytes += u64::from(file.size);
-            if bytes > 4_000_000_000 {
-                return Err("曲库超过单个 ZIP 支持的大小".into());
-            }
-            zip.start_file(&entry, opts).map_err(local_error)?;
-            paths[label] = entry.into();
-            let mut offset = 0u32;
-            while offset < file.size {
-                let mut args = id.to_le_bytes().to_vec();
-                args.push(file.kind);
-                args.extend(offset.to_le_bytes());
-                let raw = export.read(9, args).await?;
-                let data = chunk(&raw, offset, file.size)?;
-                zip.write_all(data).map_err(local_error)?;
-                offset += data.len() as u32;
-            }
+        let mut audio = selected.files.iter().filter(|file| file.kind == 0);
+        let source = audio.next().ok_or("曲目没有音频文件")?;
+        if audio.next().is_some() || !(1..=128 * 1024 * 1024).contains(&source.size) {
+            return Err("曲目文件信息无效".into());
         }
-        track["files"] = paths;
-        state::with(|s| s.library_export = Some((index + 1, total)));
-        if index + 1 == total || last_render.elapsed().as_millis() >= 400 {
-            ui::rerender();
-            last_render = Instant::now();
-        }
+        let transcoder = match source.extension.as_str() {
+            "mp3" => None,
+            "nsbc" => Some(Transcoder::new(
+                source.size,
+                !selected.recording_gain_applied && is_recording(id, track),
+            )),
+            _ => return Err("曲目音频格式不支持导出".into()),
+        };
+        let (scratch, file) = Staging::open()?;
+        Ok(Self {
+            file,
+            scratch,
+            transcoder,
+            size: source.size,
+            offset: 0,
+        })
     }
-    zip.start_file("library.json", opts).map_err(local_error)?;
-    serde_json::to_writer(&mut zip, &json!({ "version": 1, "tracks": tracks }))
-        .map_err(local_error)?;
-    zip.finish().map_err(local_error)
+
+    fn request(&self, id: u64) -> Option<Vec<u8>> {
+        if self.offset == self.size {
+            return None;
+        }
+        let mut args = id.to_le_bytes().to_vec();
+        args.push(0);
+        args.extend(self.offset.to_le_bytes());
+        Some(args)
+    }
+
+    fn write(&mut self, body: &[u8]) -> Result<(), String> {
+        let data = chunk(body, self.offset, self.size)?;
+        if let Some(transcoder) = &mut self.transcoder {
+            transcoder.write(data, &mut self.file)?;
+        } else {
+            self.file.write_all(data).map_err(local_error)?;
+        }
+        self.offset += data.len() as u32;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(File, Staging), String> {
+        if self.offset != self.size {
+            return Err("歌曲下载不完整".into());
+        }
+        if let Some(transcoder) = self.transcoder.take() {
+            transcoder.finish(&mut self.file)?;
+        }
+        self.file.seek(SeekFrom::Start(0)).map_err(local_error)?;
+        Ok((self.file, self.scratch))
+    }
 }
 
-pub async fn start() -> Result<(), String> {
+pub async fn start(id: u64) -> Result<(), String> {
     let s = state::snapshot();
     if !s.library_export_supported {
         return Err("请先更新手环上的 NoirMusic".into());
@@ -212,70 +208,210 @@ pub async fn start() -> Result<(), String> {
     if !s.music_connected() || s.active || s.transcoding || s.installing || transfer::busy() {
         return Err("请等待连接就绪及当前操作结束".into());
     }
-    CANCEL.store(false, Ordering::Release);
-    let export = Export { epoch: s.connection_epoch, addr: s.addr };
+    let track = s
+        .library
+        .into_iter()
+        .find(|track| track["id"].as_u64() == Some(id) && track["native"] == true)
+        .ok_or("曲目已不在列表，请刷新曲库")?;
+    JOB.set(Some(Job {
+        addr: s.addr,
+        epoch: s.connection_epoch,
+        id,
+        track,
+        download: None,
+        last_render: Instant::now(),
+    }));
     state::with(|s| {
         s.active = true;
-        s.library_export = Some((0, 0));
-        s.notice(state::NoticeOwner::Library, "正在读取曲库…");
+        s.library_export = Some(View {
+            id,
+            busy: true,
+            saving: false,
+            percent: None,
+            message: "正在读取歌曲…".into(),
+        });
     });
     ui::rerender();
-    let tracks = tracks(&export).await?;
-    if tracks.is_empty() {
-        return Err("曲库为空".into());
+    // Return after dispatch. Host transport and timer events advance the job.
+    if let Err(error) = transfer::send_command(8, id.to_le_bytes().to_vec()).await {
+        failed(error);
     }
+    Ok(())
+}
+
+fn complete(id: u64, message: String) {
     state::with(|s| {
-        s.library_export = Some((0, tracks.len()));
-        s.notice(state::NoticeOwner::Library, "");
+        if let Some(view) = s.library_export.as_mut().filter(|view| view.id == id) {
+            view.busy = false;
+            view.saving = false;
+            view.percent = None;
+            view.message = message;
+            s.active = false;
+        }
     });
     ui::rerender();
-    let (_scratch, file) = Staging::open()?;
-    let mut file = archive(&export, file, tracks).await?;
-    file.seek(SeekFrom::Start(0)).map_err(local_error)?;
-    state::with(|s| s.notice(state::NoticeOwner::Library, "请选择保存位置"));
-    ui::rerender();
+}
+
+pub fn failed(message: String) {
+    let job = JOB.take();
+    if let Some(job) = job {
+        transfer::clear_export_request();
+        let id = job.id;
+        drop(job);
+        complete(id, message);
+    }
+}
+
+pub fn cancel(id: u64) {
+    let current = JOB.with_borrow(|slot| slot.as_ref().map(|job| job.id));
+    if current == Some(id) {
+        failed("已取消导出".into());
+    }
+}
+
+pub fn disconnected() {
+    failed("手环已断开，导出未完成".into());
+}
+
+pub async fn received(op: u8, result: Result<Vec<u8>, String>) {
+    let mut render = false;
+    let next = JOB.with_borrow_mut(|slot| {
+        let Some(job) = slot.as_mut() else {
+            return Ok(None);
+        };
+        if !state::with(|s| {
+            s.connection_epoch == job.epoch && s.addr == job.addr && s.music_connected()
+        }) {
+            return Err("手环连接已变化，导出未完成".into());
+        }
+        let body = result?;
+        match (op, job.download.as_mut()) {
+            (8, None) => {
+                let selected = serde_json::from_slice(&body).map_err(|_| "曲目文件信息无效")?;
+                job.download = Some(Download::open(selected, job.id, &job.track)?);
+            }
+            (9, Some(download)) => download.write(&body)?,
+            _ => return Err("导出应答顺序无效".into()),
+        }
+        let download = job.download.as_ref().unwrap();
+        let args = download.request(job.id);
+        if args.is_none() || op == 8 || job.last_render.elapsed().as_millis() >= 400 {
+            job.last_render = Instant::now();
+            render = true;
+            state::with(|s| {
+                if let Some(view) = s.library_export.as_mut() {
+                    view.percent =
+                        Some(u64::from(download.offset) * 100 / u64::from(download.size));
+                    view.saving = args.is_none();
+                    view.message = if view.saving {
+                        "正在保存…"
+                    } else {
+                        "正在导出…"
+                    }
+                    .into();
+                }
+            });
+        }
+        Ok(args)
+    });
+    if render {
+        ui::rerender();
+    }
+    match next {
+        Ok(Some(args)) => {
+            if let Err(error) = transfer::send_command(9, args).await {
+                failed(error);
+            }
+        }
+        // Leave the transport callback before opening the save dialog.
+        Ok(None) => (),
+        Err(error) => failed(error),
+    }
+}
+
+pub async fn save_ready() {
+    let job = JOB.with_borrow_mut(|slot| {
+        if slot
+            .as_ref()
+            .and_then(|job| job.download.as_ref())
+            .is_some_and(|download| download.offset == download.size)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    let Some(job) = job else { return };
+    let id = job.id;
+    let result = async {
+        let name = filename(id, &job.track);
+        let (mut file, scratch) = job.download.unwrap().finish()?;
+        let saved = save(&mut file, name).await;
+        drop(file);
+        drop(scratch);
+        saved
+    }
+    .await;
+    complete(id, result.err().unwrap_or_else(|| "已导出".into()));
+}
+
+async fn save(file: &mut File, name: String) -> Result<(), String> {
     let session = dialog::save_file_start(dialog::FilterConfig {
         multiple: false,
-        extensions: vec!["zip".into()],
+        extensions: vec!["mp3".into()],
         default_directory: String::new(),
-        default_file_name: "NoirMusic-Library.zip".into(),
-    }).await.map_err(local_error)?;
-    if session.name.is_empty() {
-        dialog::save_file_abort(session.session_id).await;
-        return Err("已取消导出".into());
-    }
+        default_file_name: name,
+    })
+    .await
+    .map_err(local_error)?;
     let id = session.session_id;
-    let saved = async {
-        export.check()?;
+    let result = async {
+        if session.name.is_empty() {
+            return Err("已取消导出".into());
+        }
         let mut block = vec![0u8; 64 * 1024];
         loop {
             let n = file.read(&mut block).map_err(local_error)?;
-            if n == 0 { break; }
-            deadline::bounded(30_000, dialog::save_file_write_chunk(id, block[..n].to_vec()))
-                .await.map_err(|_| "本地写入超时")?.map_err(local_error)?;
-            export.check()?;
+            if n == 0 {
+                break;
+            }
+            deadline::bounded(
+                30_000,
+                dialog::save_file_write_chunk(id, block[..n].to_vec()),
+            )
+            .await
+            .map_err(|_| "本地写入超时")?
+            .map_err(local_error)?;
         }
         deadline::bounded(30_000, dialog::save_file_finish(id))
-            .await.map_err(|_| "本地保存超时")?.map_err(local_error)
-    }.await;
-    if let Err(error) = saved {
-        let _ = deadline::bounded(5_000, dialog::save_file_abort(id)).await;
-        return Err(error);
+            .await
+            .map_err(|_| "本地保存超时")?
+            .map_err(local_error)
     }
-    state::with(|s| s.notice(state::NoticeOwner::Library, "曲库已导出"));
-    Ok(())
+    .await;
+    if result.is_err() {
+        let _ = deadline::bounded(5_000, dialog::save_file_abort(id)).await;
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noirmusic_format::{Header, Profile};
+    use serde_json::json;
+
+    fn packet(offset: u32, data: &[u8]) -> Vec<u8> {
+        let mut bytes = b"NMX1".to_vec();
+        bytes.extend(offset.to_le_bytes());
+        bytes.extend((!transfer::crc32(!0, data)).to_le_bytes());
+        bytes.extend(data);
+        bytes
+    }
 
     #[test]
     fn chunks_reject_corruption_truncation_and_wrong_offsets() {
-        let mut bytes = b"NMX1".to_vec();
-        bytes.extend(4000u32.to_le_bytes());
-        bytes.extend((!transfer::crc32(!0, b"abc")).to_le_bytes());
-        bytes.extend(b"abc");
+        let mut bytes = packet(4000, b"abc");
         assert_eq!(chunk(&bytes, 4000, 4003).unwrap(), b"abc");
         assert!(chunk(&bytes, 4001, 4004).is_err());
         assert!(chunk(&bytes[..14], 4000, 4003).is_err());
@@ -284,13 +420,100 @@ mod tests {
     }
 
     #[test]
-    fn recordings_keep_nsbc_and_zip_paths_cannot_escape_the_library() {
-        let mut file = ExportFile { kind: 0, extension: "nsbc".into(), size: 4096 };
-        assert_eq!(
-            file.entry(7, "../录音").unwrap(),
-            ("tracks/7 _录音/audio.nsbc".into(), "audio")
-        );
-        file.extension = "../exe".into();
-        assert!(file.entry(7, "录音").is_none());
+    fn selected_recording_exports_decodable_mp3() {
+        let id = (1u64 << 52) + 170_000_000_000;
+        let track = json!({ "id": id, "name": "../录音", "artists": [{"id": 0, "name": "录音"}] });
+        assert_eq!(filename(id, &track), format!("{id} _录音.mp3"));
+        let header = Header {
+            profile: Profile::DEFAULT,
+            samples: 11_427,
+        };
+        let p = header.profile;
+        let mut sbc = noirmusic_sbc_codec::Encoder::new(p.bitpool, p.mode).unwrap();
+        let mut source = header.encode().to_vec();
+        for i in 0..header.frames() {
+            let pcm = std::array::from_fn(|n| {
+                let phase =
+                    ((i as usize * 128 + n / 2) % 100) as f32 * std::f32::consts::TAU / 100.0;
+                (phase.sin() * 500.0) as i16
+            });
+            let mut frame = [0; 119];
+            let n = sbc.encode(&pcm, &mut frame).unwrap();
+            source.extend_from_slice(&frame[..n]);
+        }
+        let export = |metadata: &Value, gain_applied: Option<bool>| {
+            let mut selected = json!({
+                "id": id, "files": [
+                    { "kind": 0, "extension": "nsbc", "size": source.len() },
+                    { "kind": 2, "extension": "lrc", "size": 3 }
+                ]
+            });
+            if let Some(gain_applied) = gain_applied {
+                selected["recording_gain_applied"] = gain_applied.into();
+            }
+            let selected = serde_json::from_value(selected).unwrap();
+            let mut download = Download::open(selected, id, metadata).unwrap();
+            for (index, data) in source.chunks(CHUNK).enumerate() {
+                let offset = (index * CHUNK) as u32;
+                let args = download.request(id).unwrap();
+                assert_eq!(&args[..8], &id.to_le_bytes());
+                assert_eq!(args[8], 0);
+                assert_eq!(&args[9..], &offset.to_le_bytes());
+                download.write(&packet(offset, data)).unwrap();
+            }
+            assert!(download.request(id).is_none());
+            let (mut file, scratch) = download.finish().unwrap();
+            let mut mp3 = Vec::new();
+            file.read_to_end(&mut mp3).unwrap();
+            drop(file);
+            drop(scratch);
+            mp3
+        };
+        let mp3 = export(&track, None);
+        let already_louder = export(&track, Some(true));
+        assert_eq!(already_louder, export(&json!({}), Some(false)));
+        let measure = |mp3: &[u8]| {
+            let mut decoder = nanomp3::Decoder::new();
+            let mut pcm = [0; nanomp3::MAX_SAMPLES_PER_FRAME];
+            let mut remaining = mp3;
+            let mut decoded_frames = 0;
+            let mut energy = 0u64;
+            while !remaining.is_empty() {
+                let (used, info) = decoder.decode(remaining, &mut pcm);
+                if used == 0 {
+                    break;
+                }
+                remaining = &remaining[used..];
+                if let Some(info) = info {
+                    assert_eq!(info.sample_rate, 44_100);
+                    assert_eq!(info.channels.num(), 2);
+                    decoded_frames += 1;
+                    energy += pcm[..info.samples_produced * 2]
+                        .iter()
+                        .map(|&sample| u64::from(sample.unsigned_abs()).pow(2))
+                        .sum::<u64>();
+                }
+            }
+            assert!(decoded_frames >= 8 && energy > 0);
+            energy
+        };
+        assert!(measure(&mp3) >= 32 * measure(&already_louder));
+    }
+
+    #[test]
+    fn original_mp3_bytes_are_unchanged() {
+        let source = b"ID3 original MP3 bytes";
+        let selected = serde_json::from_value(json!({
+            "id": 7, "files": [{ "kind": 0, "extension": "mp3", "size": source.len() }]
+        }))
+        .unwrap();
+        let mut download = Download::open(selected, 7, &Value::Null).unwrap();
+        download.write(&packet(0, source)).unwrap();
+        let (mut file, scratch) = download.finish().unwrap();
+        let mut mp3 = Vec::new();
+        file.read_to_end(&mut mp3).unwrap();
+        assert_eq!(mp3, source);
+        drop(file);
+        drop(scratch);
     }
 }

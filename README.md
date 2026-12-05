@@ -1,6 +1,6 @@
 # ChemClient
 
-ChemClient 1.7.48 is the Chem module manager and NoirMusic/Magic importer for API 4 / WASI 2.
+ChemClient 1.7.51 is the Chem module manager and NoirMusic/Magic importer for API 4 / WASI 2.
 Select an installed module to open its content uploader directly. The enable switch,
 Delete and available Update icons share one compact row beside the module.
 Normal rows show only the module name and controls. Delete uses a static trash
@@ -14,8 +14,11 @@ Deletion uses a confirmation dialog; no management panel expands.
 NoirMusic provides local MP3, NetEase and library views in the black and pale-green
 interface. Local upload starts with file selection and one Import action;
 quality, cover and lyrics are grouped under the optional import settings.
-The library tab can export a local ZIP with track metadata, original MP3/NSBC audio
-(including recordings), covers and lyrics. Export requires NoirMusic 0.4.65 or later
+Each track in the library has a download button that saves its audio as a local
+MP3. Existing MP3 files are copied without re-encoding; recordings and other
+NSBC tracks are converted on the client. Legacy recordings receive a bounded
+voice boost; newly boosted recordings and imported songs keep their input level.
+Export requires NoirMusic 0.4.65 or later
 on the wearable and AstroBox's save-file API. It does not upload the library.
 
 The independent `com.chem.manager` bridge currently supports Band 9 / 3.1.35.

@@ -74,3 +74,16 @@ int32_t chem_sbc_encoder_encode(void *context, const int16_t *pcm,
         return -5;
     return (int32_t)written;
 }
+
+int32_t chem_sbc_decode_frame(void *context, const uint8_t *frame,
+                             uint32_t length, int16_t *pcm)
+{
+    struct chem_sbc_encoder *decoder = context;
+    size_t written = 0;
+    const size_t pcm_size = CHEM_SBC_PCM_FRAMES * CHEM_SBC_CHANNELS * sizeof(int16_t);
+
+    if (decoder == NULL || frame == NULL || pcm == NULL || length == 0)
+        return -22;
+    return sbc_decode(&decoder->sbc, frame, length, pcm, pcm_size, &written)
+               == (ssize_t)length && written == pcm_size ? 0 : -5;
+}

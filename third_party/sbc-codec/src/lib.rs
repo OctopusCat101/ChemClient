@@ -13,6 +13,38 @@ unsafe extern "C" {
         output: *mut u8,
         capacity: u32,
     ) -> i32;
+    fn chem_sbc_decode_frame(context: *mut c_void, frame: *const u8, length: u32, pcm: *mut i16) -> i32;
+}
+
+pub struct Decoder {
+    storage: Vec<u8>,
+    offset: usize,
+    header: [u8; 3],
+    frame_bytes: usize,
+}
+
+impl Decoder {
+    pub fn new(bitpool: u8, mode: u8) -> Result<Self, String> {
+        let Encoder { _storage: storage, context, frame_bytes } = Encoder::new(bitpool, mode)?;
+        // The C state and its private storage stay in the same allocation.
+        let offset = context as usize - storage.as_ptr() as usize;
+        Ok(Self { storage, offset, header: [0x9c, 0xb1 | mode << 2, bitpool], frame_bytes })
+    }
+
+    pub fn decode(&mut self, frame: &[u8], pcm: &mut [i16; 256]) -> Result<(), String> {
+        if frame.len() != self.frame_bytes || !frame.starts_with(&self.header) {
+            return Err("Invalid SBC frame".into());
+        }
+        let rc = unsafe {
+            chem_sbc_decode_frame(
+                self.storage.as_mut_ptr().add(self.offset).cast(),
+                frame.as_ptr(),
+                frame.len() as u32,
+                pcm.as_mut_ptr(),
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(format!("SBC decoding failed: {rc}")) }
+    }
 }
 
 pub struct Encoder {

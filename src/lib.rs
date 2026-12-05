@@ -9,6 +9,7 @@ mod cloud_download;
 mod connection;
 mod deadline;
 mod delivery;
+mod export_mp3;
 mod installer;
 mod library_export;
 mod magic;
@@ -60,7 +61,10 @@ impl event::Guest for ChemClient {
                     .unwrap_or(&payload);
                 match tag {
                     "music-compression" => transcode::tick().await,
-                    "music-link" => transfer::tick().await,
+                    "music-link" => {
+                        transfer::tick().await;
+                        library_export::save_ready().await;
+                    }
                     "magic-link" => magic::tick().await,
                     "chem-manager" => modules::tick().await,
                     "chem-download" => cloud_download::tick().await,

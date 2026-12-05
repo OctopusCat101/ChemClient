@@ -252,15 +252,30 @@ fn late_notices_stay_on_the_origin_page() {
 #[test]
 fn library_export_progress_and_cancel_stay_on_the_library_page() {
     let mut s = fixture();
+    s.library.push(json!({"id":8,"name":"录音","native":true}));
+    s.library_export_supported = true;
+    s.tab = "library".into();
+    let initial = tree(&s);
+    let first = event_node(&initial, "library-export:7");
+    let second = event_node(&initial, "library-export:8");
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.props["aria-label"], "导出这首");
     s.active = true;
-    s.library_export = Some((1, 2));
-    s.pending_action = "library-export".into();
-    for tab in ["modules", "local", "cloud", "library", "magic"] {
+    s.library_export = Some(crate::library_export::View {
+        id: 8, busy: true, saving: false, percent: Some(42),
+        message: "正在导出…".into(),
+    });
+    for tab in ["library", "modules", "local", "cloud", "magic"] {
         s.tab = tab.into();
         let page = tree(&s);
-        assert_eq!(has_text(&page, "已读取 1 / 2 首"), tab == "library");
-        assert_eq!(has_text(&page, "取消导出"), tab == "library");
+        assert_eq!(has_text(&page, "正在导出…"), tab == "library");
         assert!(!local_transfer_visible(&s, tab));
+        if tab == "library" {
+            assert_eq!(event_node(&page, "library-export:7").id, first.id);
+            let row = page.children.iter().find(|row| has_text(row, "录音")).unwrap();
+            assert!(has_text(row, "正在导出…"));
+            assert_eq!(event_node(row, "library-export-cancel:8").props["aria-label"], "取消导出");
+        }
     }
 }
 

@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod recording_level;
+
 pub const HEADER_SIZE: usize = 32;
 pub const SAMPLE_RATE: u32 = 44_100;
 pub const FRAME_SAMPLES: u32 = 128;

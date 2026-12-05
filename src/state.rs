@@ -143,7 +143,7 @@ pub struct State {
     pub cover_side: u32,
     pub library: Vec<Value>,
     pub library_export_supported: bool,
-    pub library_export: Option<(usize, usize)>,
+    pub library_export: Option<crate::library_export::View>,
     pub active: bool,
     pub sent: u64,
     pub total: u64,
@@ -154,6 +154,9 @@ pub struct State {
     pub transcoding: bool,
 }
 impl State {
+    pub fn exporting(&self) -> bool {
+        self.library_export.as_ref().is_some_and(|view| view.busy)
+    }
     pub fn notice(&mut self, owner: NoticeOwner, text: impl Into<String>) {
         self.status = text.into();
         self.status_owner = owner;

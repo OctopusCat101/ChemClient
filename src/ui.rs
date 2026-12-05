@@ -215,7 +215,7 @@ fn button(label: &str, event: &str, primary: bool) -> ui::Element {
 }
 fn independent_action(event: &str) -> bool {
     event == "cancel"
-        || event == "library-export-cancel"
+        || event.starts_with("library-export-cancel:")
         || event == "predecode"
         || event == "upload-options"
         || event.starts_with("tab:")
@@ -241,7 +241,8 @@ fn connection_blocked(s: &state::State, event: &str) -> bool {
             || event.starts_with("boot-")
             || event.starts_with("safe-")
             || event.starts_with("magic-")
-            || matches!(event, "upload" | "library" | "library-export")
+            || matches!(event, "upload" | "library")
+            || event.starts_with("library-export:")
             || event.starts_with("cloud:")
             || event.starts_with("delete:"))
     {
@@ -274,7 +275,7 @@ fn connection_blocked(s: &state::State, event: &str) -> bool {
     {
         return !s.manager_connected();
     }
-    if event == "library-export" {
+    if event.starts_with("library-export:") {
         return !s.music_connected() || s.active || s.transcoding || s.installing;
     }
     if matches!(event, "upload" | "library")
@@ -447,6 +448,8 @@ fn icon_button(path: &str, label: &str, event: &str, accent: bool) -> ui::Elemen
 const DELETE_ICON: &str =
     "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z";
 const UPDATE_ICON: &str = "M4 12l1.41 1.41L11 7.83V20h2V7.83l5.59 5.58L20 12l-8-8-8 8z";
+const DOWNLOAD_ICON: &str = "M11 3h2v10.17l3.59-3.59L18 11l-6 6-6-6 1.41-1.42L11 13.17V3zM5 19h14v2H5z";
+const CANCEL_ICON: &str = "M6.4 5 12 10.6 17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6l5.6-5.6L5 6.4z";
 fn module_controls(s: &state::State, m: &modules::Module) -> ui::Element {
     let busy = module_busy(s) || !s.pending_action.is_empty();
     let update_available = s
@@ -522,7 +525,7 @@ fn song_activity(mut card: ui::Element, s: &state::State, id: u64) -> ui::Elemen
     let Some(job) = s.song_job.as_ref().filter(|j| j.id == id) else {
         return card;
     };
-    let uploading = s.active && s.library_export.is_none() && !crate::magic::busy();
+    let uploading = s.active && !s.exporting() && !crate::magic::busy();
     let running = job.network || uploading;
     let (bytes, total, speed) = if job.network {
         (job.received, job.total, job.speed)
@@ -653,7 +656,7 @@ fn local_transfer_visible(s: &state::State, tab: &str) -> bool {
     matches!(tab, "local" | "cloud" | "library")
         && s.active
         && s.song_job.is_none()
-        && s.library_export.is_none()
+        && !s.exporting()
 }
 fn connection_panel_visible(s: &state::State) -> bool {
     !s.manager_connected()
@@ -1532,18 +1535,7 @@ fn build(s: &state::State) -> ui::Element {
             }
         }
         "library" => {
-            root = root.child(equal_row()
-                .child(equal(disabled(button("刷新曲库", "library", true), s.active || !s.direct)))
-                .child(equal(button("导出曲库", "library-export", false))));
-            if let Some((done, total)) = s.library_export {
-                let mut progress = column().gap(8);
-                if total != 0 {
-                    progress = progress
-                        .child(text(&format!("已读取 {done} / {total} 首"), 13, MUTED))
-                        .child(progress_bar(100 * done as u64 / total as u64));
-                }
-                root = root.child(progress.child(button("取消导出", "library-export-cancel", false)));
-            }
+            root = root.child(disabled(button("刷新曲库", "library", true), s.active || !s.direct));
             if s.library.is_empty() {
                 root = root.child(card().child(text("你的随身曲库", 22, INK)).child(text(
                     "导入歌曲后，在这里管理音乐。",
@@ -1553,11 +1545,7 @@ fn build(s: &state::State) -> ui::Element {
             }
             for track in &s.library {
                 scope(&format!("page:library:track:{}", track["id"]));
-                let mut item = card().child(text(
-                    track["name"].as_str().unwrap_or("未命名歌曲"),
-                    18,
-                    INK,
-                ));
+                let title = track["name"].as_str().unwrap_or("未命名歌曲");
                 let artists = track["artists"]
                     .as_array()
                     .map(|a| {
@@ -1567,16 +1555,38 @@ fn build(s: &state::State) -> ui::Element {
                             .join(" / ")
                     })
                     .unwrap_or_default();
-                item = item.child(text(&artists, 13, MUTED));
-                if track["native"] == true {
-                    item = item.child(disabled(
-                        button(
-                            "删除",
-                            &format!("delete:{}", track["id"].as_u64().unwrap_or(0)),
-                            false,
-                        ),
-                        s.active,
+                let mut info = column().gap(4).flex_grow(1.0).width(0)
+                    .child(text(title, 18, INK));
+                if !artists.is_empty() {
+                    info = info.child(text(&artists, 13, MUTED));
+                }
+                let mut line = row().gap(4).align_center().child(info);
+                let mut current = None;
+                if let Some(id) = track["id"].as_u64().filter(|_| track["native"] == true) {
+                    current = s.library_export.as_ref().filter(|view| view.id == id);
+                    let export_event = format!("library-export:{id}");
+                    let cancel_event = format!("library-export-cancel:{id}");
+                    let delete_event = format!("delete:{id}");
+                    let can_cancel = current.is_some_and(|view| view.busy && !view.saving);
+                    let can_export = !button_blocked(s, &export_event);
+                    line = line.child(if can_cancel {
+                        icon_button(CANCEL_ICON, "取消导出", &cancel_event, false)
+                    } else {
+                        disabled(
+                            icon_button(DOWNLOAD_ICON, "导出这首", &export_event, can_export),
+                            !can_export,
+                        )
+                    }).child(disabled(
+                        icon_button(DELETE_ICON, "删除歌曲", &delete_event, false),
+                        s.active || button_blocked(s, &delete_event),
                     ));
+                }
+                let mut item = card().child(line);
+                if let Some(view) = current {
+                    item = item.child(text(&view.message, 13, MUTED));
+                    if let Some(percent) = view.percent {
+                        item = item.child(progress_bar(percent));
+                    }
                 }
                 root = root.child(item);
             }
@@ -1843,7 +1853,8 @@ fn notice_owner(id: &str, s: &state::State) -> state::NoticeOwner {
     }
     match id {
         "search" | "playlists" | "login" | "login-check" | "logout" => Cloud,
-        "library" | "library-export" | "library-export-cancel" => Library,
+        "library" => Library,
+        _ if id.starts_with("library-export:") || id.starts_with("library-export-cancel:") => Library,
         "pick" | "pick-cover" | "pick-lyrics" | "clear-attachments" => Local,
         _ if id.starts_with("playlist:") => Cloud,
         _ if id.starts_with("delete:") => Library,
@@ -2163,21 +2174,25 @@ async fn action(id: &str, _value: &str) -> Result<(), String> {
         }
         return transfer::cancel().await;
     }
-    if id == "library-export-cancel" {
-        if state::snapshot().library_export.is_some() {
-            crate::library_export::cancel();
-        }
+    if let Some(track) = id.strip_prefix("library-export-cancel:") {
+        let id = track.parse().map_err(|_| "曲目编号无效")?;
+        crate::library_export::cancel(id);
         return Ok(());
     }
     if state::snapshot().active {
         return Err("正在传送音乐，请稍候".into());
     }
     if state::snapshot().connection.busy()
-        && (matches!(id, "upload" | "library" | "library-export")
+        && (matches!(id, "upload" | "library")
+            || id.starts_with("library-export:")
             || id.starts_with("cloud:")
             || id.starts_with("delete:"))
     {
         return Err("正在准备连接，请稍候".into());
+    }
+    if let Some(track) = id.strip_prefix("library-export:") {
+        let id = track.parse().map_err(|_| "曲目编号无效")?;
+        return crate::library_export::start(id).await;
     }
     match id {
         "clear-attachments" => {
@@ -2290,7 +2305,6 @@ async fn action(id: &str, _value: &str) -> Result<(), String> {
             transcode::start(s.local_path, song, false, s.bitrate).await
         }
         "library" => transfer::refresh_library().await,
-        "library-export" => crate::library_export::start().await,
         "search" => {
             let s = state::snapshot();
             if s.query.trim().is_empty() {
