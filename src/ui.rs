@@ -215,6 +215,7 @@ fn button(label: &str, event: &str, primary: bool) -> ui::Element {
 }
 fn independent_action(event: &str) -> bool {
     event == "cancel"
+        || event == "library-export-cancel"
         || event == "predecode"
         || event == "upload-options"
         || event.starts_with("tab:")
@@ -240,7 +241,7 @@ fn connection_blocked(s: &state::State, event: &str) -> bool {
             || event.starts_with("boot-")
             || event.starts_with("safe-")
             || event.starts_with("magic-")
-            || matches!(event, "upload" | "library")
+            || matches!(event, "upload" | "library" | "library-export")
             || event.starts_with("cloud:")
             || event.starts_with("delete:"))
     {
@@ -272,6 +273,9 @@ fn connection_blocked(s: &state::State, event: &str) -> bool {
         .any(|prefix| event.starts_with(prefix))
     {
         return !s.manager_connected();
+    }
+    if event == "library-export" {
+        return !s.music_connected() || s.active || s.transcoding || s.installing;
     }
     if matches!(event, "upload" | "library")
         || event.starts_with("cloud:")
@@ -518,7 +522,7 @@ fn song_activity(mut card: ui::Element, s: &state::State, id: u64) -> ui::Elemen
     let Some(job) = s.song_job.as_ref().filter(|j| j.id == id) else {
         return card;
     };
-    let uploading = s.active && !crate::magic::busy();
+    let uploading = s.active && s.library_export.is_none() && !crate::magic::busy();
     let running = job.network || uploading;
     let (bytes, total, speed) = if job.network {
         (job.received, job.total, job.speed)
@@ -646,7 +650,10 @@ fn standalone_song_visible(s: &state::State, tab: &str) -> bool {
             .is_some_and(|job| tab != "cloud" || !s.results.iter().any(|song| song.id == job.id))
 }
 fn local_transfer_visible(s: &state::State, tab: &str) -> bool {
-    matches!(tab, "local" | "cloud" | "library") && s.active && s.song_job.is_none()
+    matches!(tab, "local" | "cloud" | "library")
+        && s.active
+        && s.song_job.is_none()
+        && s.library_export.is_none()
 }
 fn connection_panel_visible(s: &state::State) -> bool {
     !s.manager_connected()
@@ -1525,10 +1532,18 @@ fn build(s: &state::State) -> ui::Element {
             }
         }
         "library" => {
-            root = root.child(disabled(
-                button("刷新曲库", "library", true),
-                s.active || !s.direct,
-            ));
+            root = root.child(equal_row()
+                .child(equal(disabled(button("刷新曲库", "library", true), s.active || !s.direct)))
+                .child(equal(button("导出曲库", "library-export", false))));
+            if let Some((done, total)) = s.library_export {
+                let mut progress = column().gap(8);
+                if total != 0 {
+                    progress = progress
+                        .child(text(&format!("已读取 {done} / {total} 首"), 13, MUTED))
+                        .child(progress_bar(100 * done as u64 / total as u64));
+                }
+                root = root.child(progress.child(button("取消导出", "library-export-cancel", false)));
+            }
             if s.library.is_empty() {
                 root = root.child(card().child(text("你的随身曲库", 22, INK)).child(text(
                     "导入歌曲后，在这里管理音乐。",
@@ -1828,7 +1843,7 @@ fn notice_owner(id: &str, s: &state::State) -> state::NoticeOwner {
     }
     match id {
         "search" | "playlists" | "login" | "login-check" | "logout" => Cloud,
-        "library" => Library,
+        "library" | "library-export" | "library-export-cancel" => Library,
         "pick" | "pick-cover" | "pick-lyrics" | "clear-attachments" => Local,
         _ if id.starts_with("playlist:") => Cloud,
         _ if id.starts_with("delete:") => Library,
@@ -2148,11 +2163,17 @@ async fn action(id: &str, _value: &str) -> Result<(), String> {
         }
         return transfer::cancel().await;
     }
+    if id == "library-export-cancel" {
+        if state::snapshot().library_export.is_some() {
+            crate::library_export::cancel();
+        }
+        return Ok(());
+    }
     if state::snapshot().active {
         return Err("正在传送音乐，请稍候".into());
     }
     if state::snapshot().connection.busy()
-        && (matches!(id, "upload" | "library")
+        && (matches!(id, "upload" | "library" | "library-export")
             || id.starts_with("cloud:")
             || id.starts_with("delete:"))
     {
@@ -2269,6 +2290,7 @@ async fn action(id: &str, _value: &str) -> Result<(), String> {
             transcode::start(s.local_path, song, false, s.bitrate).await
         }
         "library" => transfer::refresh_library().await,
+        "library-export" => crate::library_export::start().await,
         "search" => {
             let s = state::snapshot();
             if s.query.trim().is_empty() {

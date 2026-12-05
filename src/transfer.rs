@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     sync::{Mutex, OnceLock},
+    task::{Poll, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -52,6 +53,12 @@ struct Link {
     assets: VecDeque<(String, Value, String)>,
     completed_assets: u8,
     chunk_size: usize,
+    export_reply: Option<ExportReply>,
+}
+#[derive(Default)]
+struct ExportReply {
+    result: Option<Result<Vec<u8>, String>>,
+    wake: Option<Waker>,
 }
 static LINK: OnceLock<Mutex<Link>> = OnceLock::new();
 fn link<R>(f: impl FnOnce(&mut Link) -> R) -> R {
@@ -71,6 +78,7 @@ fn link<R>(f: impl FnOnce(&mut Link) -> R) -> R {
 }
 
 pub fn reset_connection() {
+    cancel_export("手环已断开，导出未完成");
     let timer = link(|l| {
         l.pending = None;
         l.list_offset = 0;
@@ -86,6 +94,7 @@ pub fn reset_connection() {
         s.attachments_supported = false;
         s.cover_side = 0;
         s.library.clear();
+        s.library_export_supported = false;
     });
 }
 pub fn disconnected() {
@@ -254,7 +263,7 @@ pub async fn tick() {
         }
         // File ACKs are available only on the receive owner. Poll promptly
         // during transfer, backing off when flash writes take longer.
-        let delay = if matches!(l.command, 3 | 4) {
+        let delay = if matches!(l.command, 3 | 4 | 8 | 9) {
             (25u128 << p.polls.min(3)).min(100)
         } else {
             100
@@ -296,7 +305,7 @@ pub async fn received(payload: &str) {
     let Ok(packet) = STANDARD.decode(payload) else {
         return;
     };
-    let Some((id, status, value)) = protocol::decode(&packet) else {
+    let Some((id, status, body)) = protocol::decode(&packet) else {
         return;
     };
     // A poll may arrive before the original command; resend the same ID.
@@ -338,6 +347,19 @@ pub async fn received(payload: &str) {
     let Some(op) = op else {
         return;
     };
+    if link(|l| l.export_reply.is_some()) {
+        let result = if status == 0 {
+            Ok(body.to_vec())
+        } else {
+            Err(serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|value| value["error"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("曲库读取失败（{status}）")))
+        };
+        finish_export_request(result);
+        return;
+    }
+    let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     connection::reply_received();
     if link(|l| l.upload.as_ref().is_some_and(|u| u.cancel_requested))
         && matches!(op, 3 | 4)
@@ -378,6 +400,7 @@ pub async fn received(payload: &str) {
                         .as_u64()
                         .unwrap_or(0)
                         .min(u64::from(u32::MAX)) as u32;
+                    s.library_export_supported = value["library_export"] == 1;
                     s.connection = connection::Phase::Ready;
                 });
                 Ok(())
@@ -517,6 +540,53 @@ pub async fn refresh_library() -> Result<(), String> {
 }
 pub fn busy() -> bool {
     link(|l| l.pending.is_some() || l.upload.is_some())
+}
+pub async fn export_request(op: u8, args: Vec<u8>) -> Result<Vec<u8>, String> {
+    if !link(|l| {
+        if l.pending.is_some() || l.upload.is_some() || l.export_reply.is_some() {
+            return false;
+        }
+        l.export_reply = Some(ExportReply::default());
+        true
+    }) {
+        return Err("请先完成当前操作".into());
+    }
+    let result = match send_command(op, args).await {
+        Ok(()) => std::future::poll_fn(|cx| link(|l| {
+            let Some(reply) = l.export_reply.as_mut() else {
+                return Poll::Ready(Err("导出已取消".into()));
+            };
+            if let Some(result) = reply.result.take() {
+                Poll::Ready(result)
+            } else {
+                reply.wake = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })).await,
+        Err(error) => Err(error),
+    };
+    link(|l| l.export_reply = None);
+    result
+}
+
+fn finish_export_request(result: Result<Vec<u8>, String>) -> bool {
+    let wake = link(|l| {
+        let reply = l.export_reply.as_mut()?;
+        if reply.result.is_none() {
+            reply.result = Some(result);
+        }
+        let wake = reply.wake.take();
+        l.pending = None;
+        Some(wake)
+    });
+    if let Some(Some(waker)) = &wake {
+        waker.wake_by_ref();
+    }
+    wake.is_some()
+}
+
+pub fn cancel_export(message: &str) {
+    finish_export_request(Err(message.into()));
 }
 pub async fn start(path: String, mut song: Value, temporary: bool) -> Result<(), String> {
     if busy() {
@@ -661,7 +731,7 @@ async fn begin_upload(
     }
     result
 }
-fn crc32(mut crc: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(mut crc: u32, bytes: &[u8]) -> u32 {
     const NIBBLES: [u32; 16] = [
         0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158,
         0x5005713c, 0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4,
@@ -762,6 +832,10 @@ fn retain_upload() -> bool {
     true
 }
 fn fail(e: String) {
+    if link(|l| l.export_reply.is_some()) {
+        cancel_export(&e);
+        return;
+    }
     let handshake = link(|l| {
         l.pending = None;
         l.command == 1

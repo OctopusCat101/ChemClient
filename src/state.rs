@@ -142,6 +142,8 @@ pub struct State {
     pub attachments_supported: bool,
     pub cover_side: u32,
     pub library: Vec<Value>,
+    pub library_export_supported: bool,
+    pub library_export: Option<(usize, usize)>,
     pub active: bool,
     pub sent: u64,
     pub total: u64,

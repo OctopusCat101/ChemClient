@@ -108,23 +108,15 @@ pub fn decode_package<'a>(packet: &'a [u8], package: &str) -> Option<&'a [u8]> {
     }
     fields(message, 2)
 }
-pub fn decode(packet: &[u8]) -> Option<(u32, i32, serde_json::Value)> {
-    if packet.len() > 8192 {
-        return None;
-    }
-    let message = fields(fields(packet, 22)?, 9)?;
-    let info = fields(message, 1)?;
-    if fields(info, 1)? != PACKAGE.as_bytes() {
-        return None;
-    }
-    let b = fields(message, 2)?;
+pub fn decode(packet: &[u8]) -> Option<(u32, i32, &[u8])> {
+    let b = decode_package(packet, PACKAGE)?;
     if b.len() < 12 || &b[..4] != b"CMO1" {
         return None;
     }
     Some((
         u32::from_le_bytes(b[4..8].try_into().ok()?),
         i32::from_le_bytes(b[8..12].try_into().ok()?),
-        serde_json::from_slice(&b[12..]).unwrap_or(serde_json::Value::Null),
+        &b[12..],
     ))
 }
 #[cfg(test)]
@@ -167,7 +159,7 @@ mod tests {
         packet[3] = 9;
         let (id, status, value) = decode(&packet).unwrap();
         assert_eq!((id, status), (42, 0));
-        assert_eq!(value["offset"], 16384);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(value).unwrap()["offset"], 16384);
         for end in 0..packet.len() {
             assert!(decode(&packet[..end]).is_none());
         }

@@ -10,6 +10,7 @@ mod connection;
 mod deadline;
 mod delivery;
 mod installer;
+mod library_export;
 mod magic;
 mod modules;
 mod netease;

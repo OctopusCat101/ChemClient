@@ -250,6 +250,21 @@ fn late_notices_stay_on_the_origin_page() {
     }
 }
 #[test]
+fn library_export_progress_and_cancel_stay_on_the_library_page() {
+    let mut s = fixture();
+    s.active = true;
+    s.library_export = Some((1, 2));
+    s.pending_action = "library-export".into();
+    for tab in ["modules", "local", "cloud", "library", "magic"] {
+        s.tab = tab.into();
+        let page = tree(&s);
+        assert_eq!(has_text(&page, "已读取 1 / 2 首"), tab == "library");
+        assert_eq!(has_text(&page, "取消导出"), tab == "library");
+        assert!(!local_transfer_visible(&s, tab));
+    }
+}
+
+#[test]
 fn same_named_magic_packs_have_separate_stable_controls_after_removal() {
     let mut s = fixture();
     s.tab = "magic".into();
